@@ -22,28 +22,24 @@ const EPIC_CHUNK_ATTEMPTS: u32 = 4;
 /// Taille de chaque segment Xbox téléchargé en parallèle.
 const XBOX_RANGE_BYTES: u64 = 4 * 1024 * 1024;
 /// Nombre de connexions parallèles pour les segments Xbox.
-const XBOX_WORKERS: usize = 4;
+const XBOX_WORKERS: usize = 2;
 /// Nombre de workers parallèles pour les chunks Epic.
-const EPIC_CHUNK_WORKERS: usize = 4;
+const EPIC_CHUNK_WORKERS: usize = 2;
 /// Nombre de clients HTTP (donc de connexions TCP) pour les chunks Epic.
 const EPIC_CONNECTIONS: usize = 2;
 /// Nombre de workers pour la vérification SHA-1 des fichiers Epic.
 const VERIFY_WORKERS: usize = 8;
 /// Bornes du nombre de requêtes simultanées, ajusté en direct selon le débit mesuré.
 const ADAPTIVE_MIN_WORKERS: usize = 2;
-const ADAPTIVE_MAX_WORKERS: usize = 6;
+const ADAPTIVE_MAX_WORKERS: usize = 3;
 /// Pas d'augmentation à chaque essai et durée de maintien (en intervalles) après un essai raté.
 const ADAPTIVE_STEP: usize = 1;
 const ADAPTIVE_HOLD_INTERVALS: u32 = 8;
 const ADAPTIVE_INTERVAL: Duration = Duration::from_secs(2);
 
-/// Limite de débit par défaut (octets/s) : 5 Mo/s.
-const DEFAULT_BANDWIDTH_LIMIT: u64 = 5_000_000;
-/// Rafale autorisée, en secondes de débit.
-const BURST_SECONDS: f64 = 0.25;
-
-/// Débit maximal total des téléchargements, en octets/s. 0 = illimité.
-static BANDWIDTH_LIMIT: AtomicU64 = AtomicU64::new(0);
+const INITIAL_BANDWIDTH_LIMIT: u64 = 10_000_000;
+const BANDWIDTH_BURST_SECONDS: f64 = 0.01;
+static BANDWIDTH_LIMIT: AtomicU64 = AtomicU64::new(INITIAL_BANDWIDTH_LIMIT);
 
 /// Seau à jetons partagé par tous les téléchargements.
 struct Bucket {
@@ -58,12 +54,12 @@ pub fn set_bandwidth_limit(bytes_per_sec: u64) {
     *BUCKET.lock().unwrap_or_else(PoisonError::into_inner) = None;
 }
 
-/// Limite au démarrage : 5 Mo/s, ou la valeur de UD_BANDWIDTH_LIMIT (octets/s) si elle est définie.
 fn default_bandwidth_limit() -> u64 {
     std::env::var("UD_BANDWIDTH_LIMIT")
         .ok()
-        .and_then(|value| value.trim().parse().ok())
-        .unwrap_or(DEFAULT_BANDWIDTH_LIMIT)
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .filter(|value| *value > 0)
+        .unwrap_or_else(crate::settings::download_bandwidth_limit)
 }
 
 /// Réserve `bytes` octets dans le seau et renvoie le délai à attendre avant de les accepter.
@@ -73,7 +69,7 @@ fn reserve_bandwidth(bytes: u64) -> Duration {
         return Duration::ZERO;
     }
     let rate = rate as f64;
-    let burst = rate * BURST_SECONDS;
+    let burst = rate * BANDWIDTH_BURST_SECONDS;
     let now = Instant::now();
     let mut guard = BUCKET.lock().unwrap_or_else(PoisonError::into_inner);
     let bucket = guard.get_or_insert(Bucket {
@@ -93,17 +89,24 @@ fn reserve_bandwidth(bytes: u64) -> Duration {
 
 /// Version async (workers Xbox et Epic).
 async fn throttle_async(bytes: u64) {
-    let wait = reserve_bandwidth(bytes);
-    if !wait.is_zero() {
-        tokio::time::sleep(wait).await;
+    // Petits blocs et rafales courtes pour maintenir un débit régulier.
+    for part in (0..bytes).step_by(8 * 1024) {
+        let count = (bytes - part).min(8 * 1024);
+        let wait = reserve_bandwidth(count);
+        if !wait.is_zero() {
+            tokio::time::sleep(wait).await;
+        }
     }
 }
 
 /// Version bloquante (téléchargement séquentiel).
 fn throttle_blocking(bytes: u64) {
-    let wait = reserve_bandwidth(bytes);
-    if !wait.is_zero() {
-        std::thread::sleep(wait);
+    for part in (0..bytes).step_by(8 * 1024) {
+        let count = (bytes - part).min(8 * 1024);
+        let wait = reserve_bandwidth(count);
+        if !wait.is_zero() {
+            std::thread::sleep(wait);
+        }
     }
 }
 
@@ -354,7 +357,9 @@ fn async_client(timeout: Duration) -> Result<reqwest::Client, String> {
         .connect_timeout(Duration::from_secs(20))
         .timeout(timeout)
         .user_agent(crate::net::USER_AGENT)
-        .http2_adaptive_window(true)
+        .http2_adaptive_window(false)
+        .http2_initial_stream_window_size(32 * 1024)
+        .http2_initial_connection_window_size(64 * 1024)
         .http2_keep_alive_interval(Duration::from_secs(20))
         .http2_keep_alive_timeout(Duration::from_secs(10))
         .http2_keep_alive_while_idle(true)
@@ -4230,7 +4235,9 @@ fn transfer(
     let client = Client::builder()
         .connect_timeout(Duration::from_secs(20))
         .user_agent(crate::net::USER_AGENT)
-        .http2_adaptive_window(true)
+        .http2_adaptive_window(false)
+        .http2_initial_stream_window_size(32 * 1024)
+        .http2_initial_connection_window_size(64 * 1024)
         .build()
         .map_err(|error| {
             download_log(format!("Could not create HTTP client: {error}"));
@@ -4578,8 +4585,8 @@ mod tests {
         set_bandwidth_limit(1_000_000);
         let first = reserve_bandwidth(250_000);
         let second = reserve_bandwidth(1_000_000);
-        set_bandwidth_limit(0);
-        assert_eq!(first, Duration::ZERO);
+        set_bandwidth_limit(INITIAL_BANDWIDTH_LIMIT);
+        assert!(first >= Duration::from_millis(230));
         assert!(second >= Duration::from_millis(900));
     }
 

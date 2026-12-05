@@ -1,4 +1,4 @@
-﻿using System.Diagnostics;
+using System.Diagnostics;
 using System.Net.Http.Headers;
 
 namespace XvdTool.Streaming;
@@ -7,7 +7,7 @@ public sealed class HttpFileStream : Stream
 {
     public string Url { get; }
 
-    private readonly HttpClient _httpClient = new();
+    private readonly HttpClient _httpClient = new() { Timeout = TimeSpan.FromMinutes(10) };
     private long _contentLength = -1;
 
     private HttpFileStream(string url)
@@ -43,22 +43,34 @@ public sealed class HttpFileStream : Stream
         var actualLength = Math.Min(position + count, _contentLength);
         if (position >= actualLength)
             return [];
-        var request = new HttpRequestMessage(HttpMethod.Get, Url);
-        request.Headers.Range = new RangeHeaderValue(position, actualLength - 1);
-        var response = _httpClient.Send(request);
-        response.EnsureSuccessStatusCode();
-        using var stream = response.Content.ReadAsStream();
-        var buffer = new byte[actualLength - position];
-        var offset = 0;
-        while (offset < buffer.Length)
+        var buffer = new byte[checked((int)(actualLength - position))];
+        Exception? lastError = null;
+        for (var attempt = 1; attempt <= 5; attempt++)
         {
-            var read = stream.Read(buffer, offset, buffer.Length - offset);
-            if (read <= 0) break;
-            offset += read;
+            try
+            {
+                using var request = new HttpRequestMessage(HttpMethod.Get, Url);
+                request.Headers.Range = new RangeHeaderValue(position, actualLength - 1);
+                using var response = _httpClient.Send(request, HttpCompletionOption.ResponseHeadersRead);
+                response.EnsureSuccessStatusCode();
+                using var stream = response.Content.ReadAsStream();
+                var offset = 0;
+                while (offset < buffer.Length)
+                {
+                    var read = stream.Read(buffer, offset, buffer.Length - offset);
+                    if (read == 0) throw new EndOfStreamException("The server ended a ranged response before all requested bytes arrived.");
+                    offset += read;
+                }
+                return buffer;
+            }
+            catch (Exception ex) when (ex is HttpRequestException or IOException or TaskCanceledException)
+            {
+                lastError = ex;
+                if (attempt < 5) Thread.Sleep(TimeSpan.FromSeconds(Math.Min(attempt * 2, 10)));
+            }
         }
-        return buffer;
+        throw new IOException($"Failed to read URL range {position}-{actualLength - 1} after 5 attempts.", lastError);
     }
-
     public override int Read(byte[] buffer, int offset, int count)
     {
         var data = ReadRange(Position, count);

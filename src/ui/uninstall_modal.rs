@@ -1,102 +1,110 @@
-//! Fenêtre de confirmation de désinstallation.
-use super::{Action, theme};
+//! Styled, input-blocking uninstall dialogs.
+use super::{Action, icons, theme, widgets};
 use crate::library::{LibraryEntry, UninstallProgress};
-use eframe::egui;
+use eframe::egui::{self, Color32, RichText};
+
+fn frame() -> egui::Frame {
+    egui::Frame::new()
+        .fill(theme::BG_MODAL)
+        .stroke(egui::Stroke::new(1.0, theme::BORDER_STRONG))
+        .corner_radius(14)
+        .inner_margin(egui::Margin::same(28))
+        .shadow(egui::epaint::Shadow {
+            offset: [0, 12],
+            blur: 42,
+            spread: 0,
+            color: Color32::from_black_alpha(180),
+        })
+}
+
+fn heading(ui: &mut egui::Ui, title: &str, name: &str) {
+    ui.horizontal(|ui| {
+        egui::Frame::new()
+            .fill(theme::DANGER.linear_multiply(0.15))
+            .corner_radius(12)
+            .inner_margin(egui::Margin::same(13))
+            .show(ui, |ui| {
+                ui.add(icons::trash(24.0).tint(theme::DANGER));
+            });
+        ui.add_space(10.0);
+        ui.vertical(|ui| {
+            ui.label(
+                RichText::new(title)
+                    .size(22.0)
+                    .strong()
+                    .color(theme::TEXT_TITLE),
+            );
+            ui.add(egui::Label::new(widgets::muted(name, 13.0)).wrap());
+        });
+    });
+}
 
 pub fn show(ctx: &egui::Context, entry: &LibraryEntry, out: &mut Vec<Action>) {
-    let mut open = true;
     let mut confirm = false;
     let mut dismiss = false;
-
-    egui::Window::new("Uninstall game?")
-        .id(egui::Id::new("uninstall_confirmation"))
-        .collapsible(false)
-        .resizable(false)
-        .default_width(460.0)
-        .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
-        .open(&mut open)
+    let response = egui::Modal::new(egui::Id::new("uninstall_confirmation"))
+        .frame(frame()).backdrop_color(Color32::from_black_alpha(170))
         .show(ctx, |ui| {
-            ui.label(format!("Uninstall {}?", entry.name));
-            ui.add_space(6.0);
-            ui.label("The game will be removed from Windows if needed, then its files will be permanently deleted:");
-            ui.add(
-                egui::Label::new(entry.path.display().to_string())
-                    .wrap_mode(egui::TextWrapMode::Wrap),
-            );
-            ui.add_space(14.0);
-            ui.horizontal(|ui| {
-                if ui.button("Cancel").clicked() {
-                    dismiss = true;
-                }
-                if ui
-                    .add(egui::Button::new("Uninstall").fill(theme::DANGER))
-                    .clicked()
-                {
-                    confirm = true;
-                }
+            ui.set_width((ctx.content_rect().width() - 88.0).clamp(240.0, 460.0));
+            heading(ui, "Uninstall game?", &entry.name);
+            ui.add_space(22.0);
+            ui.label(widgets::muted("This will permanently delete the game files and remove its Windows registration and desktop shortcuts.", 13.0));
+            ui.add_space(16.0);
+            egui::Frame::new().fill(theme::BG_CARD).corner_radius(8)
+                .inner_margin(egui::Margin::same(14)).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(RichText::new("INSTALL LOCATION").size(10.0).strong().color(theme::TEXT_SUBTLE));
+                    ui.add_space(4.0);
+                    ui.add(egui::Label::new(widgets::muted(entry.path.display().to_string(), 12.0)).wrap());
+                    ui.add_space(8.0);
+                    ui.label(RichText::new(format!("{} on disk", crate::util::format_size(entry.bytes))).size(12.0).color(theme::TEXT_TITLE));
+                });
+            ui.add_space(24.0);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                confirm = ui.add(egui::Button::new(RichText::new("Uninstall").strong().color(Color32::WHITE))
+                    .fill(theme::DANGER).stroke(egui::Stroke::NONE).corner_radius(8)
+                    .min_size(egui::vec2(126.0, 40.0))).clicked();
+                dismiss = ui.add(egui::Button::new("Keep game").fill(theme::BG_CARD)
+                    .stroke(egui::Stroke::new(1.0, theme::BORDER)).corner_radius(8)
+                    .min_size(egui::vec2(112.0, 40.0))).clicked();
             });
         });
-
     if confirm {
         out.push(Action::ConfirmUninstall);
-    } else if !open || dismiss {
+    } else if dismiss || response.should_close() {
         out.push(Action::DismissUninstall);
     }
 }
 
-/// Fenêtre d'avancement pendant la désinstallation (barre fine + étape en cours).
 pub fn show_progress(ctx: &egui::Context, progress: &UninstallProgress) {
-    egui::Window::new("Uninstalling…")
-        .id(egui::Id::new("uninstall_progress"))
-        .collapsible(false)
-        .resizable(false)
-        .title_bar(false)
-        .default_width(420.0)
-        .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+    egui::Modal::new(egui::Id::new("uninstall_progress"))
+        .frame(frame())
+        .backdrop_color(Color32::from_black_alpha(170))
         .show(ctx, |ui| {
-            ui.set_min_width(380.0);
-            ui.label(
-                egui::RichText::new(format!("Uninstalling {}", progress.name))
-                    .size(16.0)
-                    .strong(),
+            ui.set_width((ctx.content_rect().width() - 88.0).clamp(240.0, 460.0));
+            heading(ui, "Uninstalling game", &progress.name);
+            ui.add_space(22.0);
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(widgets::muted(&progress.stage, 12.0));
+            });
+            ui.add_space(14.0);
+            let fraction = progress.fraction.map(|value| value.clamp(0.0, 1.0));
+            ui.add(
+                egui::ProgressBar::new(fraction.unwrap_or(0.0))
+                    .desired_width(ui.available_width())
+                    .desired_height(6.0)
+                    .corner_radius(3)
+                    .fill(theme::DANGER)
+                    .animate(fraction.is_none()),
             );
-            ui.add_space(4.0);
-            ui.label(super::widgets::muted(&progress.stage, 12.0));
-            ui.add_space(10.0);
-            match progress.fraction {
-                Some(fraction) => {
-                    let fraction = fraction.clamp(0.0, 1.0);
-                    ui.horizontal(|row| {
-                        let percent_width = 42.0;
-                        let bar_width =
-                            (row.available_width() - percent_width - row.spacing().item_spacing.x)
-                                .max(24.0);
-                        row.add(
-                            egui::ProgressBar::new(fraction)
-                                .desired_width(bar_width)
-                                .desired_height(4.0)
-                                .corner_radius(2)
-                                .fill(theme::DANGER),
-                        );
-                        row.add_sized(
-                            [percent_width, 18.0],
-                            egui::Label::new(super::widgets::muted(
-                                format!("{:.0}%", fraction * 100.0),
-                                11.0,
-                            ))
-                            .halign(egui::Align::RIGHT),
-                        );
-                    });
-                }
-                None => {
-                    ui.add(
-                        egui::ProgressBar::new(0.0)
-                            .desired_width(ui.available_width())
-                            .desired_height(4.0)
-                            .corner_radius(2)
-                            .animate(true),
-                    );
-                }
+            ui.add_space(8.0);
+            if let Some(fraction) = fraction {
+                ui.label(widgets::muted(
+                    format!("{:.0}% complete", fraction * 100.0),
+                    11.0,
+                ));
             }
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
         });
 }

@@ -1,6 +1,7 @@
-﻿using System.Diagnostics;
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
+using System.Text.Json;
 using DiscUtils;
 using DiscUtils.Ntfs;
 using DiscUtils.Partitions;
@@ -410,6 +411,19 @@ public partial class StreamedXvdFile : IDisposable
         }
 
         var fullOutputPath = Path.GetFullPath(outputPath); // Expand path to prevent issues later
+        Directory.CreateDirectory(fullOutputPath);
+        var resumePath = Path.Combine(fullOutputPath, ".xvdtool-streaming-resume.json");
+        var sourceIdentity = _stream is HttpFileStream httpStream
+            ? httpStream.Url
+            : _stream is FileStream fileStream ? fileStream.Name : "unknown-source";
+        using var identityHash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        identityHash.AppendData(System.Text.Encoding.UTF8.GetBytes(
+            $"{sourceIdentity}|{_stream.Length}|{_header.VDUID}"));
+        identityHash.AppendData(key.DataKey.AsReadOnlySpan<byte>());
+        identityHash.AppendData(key.TweakKey.AsReadOnlySpan<byte>());
+        var resumeIdentity = Convert.ToHexString(identityHash.GetHashAndReset());
+        var resumeState = LoadResumeState(resumePath, resumeIdentity);
+        var completedRegions = resumeState.CompletedRegions.ToHashSet();
 
         var firstSegmentOffset = XvdMath.PageNumberToOffset(_xvcUpdateSegments[0].PageNum);
 
@@ -432,12 +446,19 @@ public partial class StreamedXvdFile : IDisposable
                     .ToArray();
         }
 
+        extractableRegionList = extractableRegionList
+            .Where(region => !completedRegions.Contains((uint)region.Id))
+            .ToArray();
+        if (completedRegions.Count > 0)
+            ConsoleLogger.WriteInfoLine($"Resume: skipping {completedRegions.Count} completed region(s).");
+
         if (onProgress != null)
         {
             // Machine-readable mode: direct extraction, callback on every page
             for (int i = 0; i < extractableRegionList.Length; i++)
             {
                 var region = extractableRegionList[i];
+                var regionId = (uint)region.Id;
                 ExtractRegion(
                     null,
                     fullOutputPath,
@@ -448,8 +469,18 @@ public partial class StreamedXvdFile : IDisposable
                     region.FirstSegmentIndex,
                     _encrypted && region.KeyId != XvcConstants.XVC_KEY_NONE,
                     skipHashCheck,
-                    onProgress
+                    onProgress,
+                    resumeState.RegionPages.GetValueOrDefault(regionId),
+                    pages =>
+                    {
+                        resumeState.RegionPages[regionId] = pages;
+                        SaveResumeState(resumePath, resumeIdentity, resumeState);
+                    }
                 );
+                completedRegions.Add((uint)region.Id);
+                resumeState.CompletedRegions = completedRegions.ToArray();
+                resumeState.RegionPages.Remove(regionId);
+                SaveResumeState(resumePath, resumeIdentity, resumeState);
             }
             return;
         }
@@ -482,6 +513,7 @@ public partial class StreamedXvdFile : IDisposable
                 {
                     var region = extractableRegionList[i];
                     var task = tasks[i];
+                    var regionId = (uint)region.Id;
 
                     task.StartTask();
 
@@ -494,12 +526,61 @@ public partial class StreamedXvdFile : IDisposable
                         region.Length,
                         region.FirstSegmentIndex,
                         _encrypted && region.KeyId != XvcConstants.XVC_KEY_NONE,
-                        skipHashCheck
+                        skipHashCheck,
+                        null,
+                        resumeState.RegionPages.GetValueOrDefault(regionId),
+                        pages =>
+                        {
+                            resumeState.RegionPages[regionId] = pages;
+                            SaveResumeState(resumePath, resumeIdentity, resumeState);
+                        }
                     );
+
+                    completedRegions.Add((uint)region.Id);
+                    resumeState.CompletedRegions = completedRegions.ToArray();
+                    resumeState.RegionPages.Remove(regionId);
+                    SaveResumeState(resumePath, resumeIdentity, resumeState);
 
                     task.StopTask();
                 }
             });
+    }
+
+    private static ExtractionResumeState LoadResumeState(string path, string identity)
+    {
+        try
+        {
+            if (!File.Exists(path)) return new ExtractionResumeState(identity, [], []);
+            var state = JsonSerializer.Deserialize<ExtractionResumeState>(File.ReadAllText(path));
+            return state?.Identity == identity ? state : new ExtractionResumeState(identity, [], []);
+        }
+        catch
+        {
+            return new ExtractionResumeState(identity, [], []);
+        }
+    }
+
+    private static void SaveResumeState(string path, string identity, ExtractionResumeState state)
+    {
+        var tempPath = path + ".tmp";
+        state.CompletedRegions = state.CompletedRegions.Order().ToArray();
+        File.WriteAllText(tempPath, JsonSerializer.Serialize(state));
+        File.Move(tempPath, path, overwrite: true);
+    }
+
+    private sealed class ExtractionResumeState
+    {
+        public ExtractionResumeState() { }
+        public ExtractionResumeState(string identity, uint[] completedRegions, Dictionary<uint, long> regionPages)
+        {
+            Identity = identity;
+            CompletedRegions = completedRegions;
+            RegionPages = regionPages;
+        }
+
+        public string Identity { get; set; } = "";
+        public uint[] CompletedRegions { get; set; } = [];
+        public Dictionary<uint, long> RegionPages { get; set; } = [];
     }
 
     private void ExtractRegion(
@@ -512,7 +593,9 @@ public partial class StreamedXvdFile : IDisposable
         uint startSegment,
         bool shouldDecrypt, 
         bool skipHashCheck = false,
-        Action<long, long, long, uint>? onProgress = null
+        Action<long, long, long, uint>? onProgress = null,
+        long resumePages = 0,
+        Action<long>? onCheckpoint = null
     )
     {
         Debug.Assert(_xvcUpdateSegments[(int)startSegment].PageNum == XvdMath.OffsetToPageNumber(regionOffset));
@@ -527,7 +610,7 @@ public partial class StreamedXvdFile : IDisposable
 
         // Page Cache
         var refreshPageCache = true;
-        var totalPageCacheOffset = (long)regionOffset;
+        var totalPageCacheOffset = (long)regionOffset + resumePages * XvdFile.PAGE_SIZE;
 
         var pageCacheOffset = 0;
 
@@ -537,7 +620,7 @@ public partial class StreamedXvdFile : IDisposable
         // Hash Cache
         var refreshHashCache = _dataIntegrity;
         var totalHashCacheOffset =
-            (long) CalculateHashEntryBlockOffset(XvdMath.OffsetToPageNumber(regionOffset - _userDataOffset),
+            (long) CalculateHashEntryBlockOffset(XvdMath.OffsetToPageNumber(regionOffset - _userDataOffset) + (ulong)resumePages,
                 out var hashCacheEntry);
 
         var hashCacheOffset = (int)(hashCacheEntry * XvdFile.HASH_ENTRY_LENGTH);
@@ -550,8 +633,25 @@ public partial class StreamedXvdFile : IDisposable
 
         // Progression tracking
         var currentSegment = startSegment;
-        var currentPageNumber = 0;
+        var currentPageNumber = resumePages;
         var totalPageNumber = (long) XvdMath.OffsetToPageNumber(regionLength);
+        if (resumePages > 0)
+        {
+            ConsoleLogger.WriteInfoLine($"Resuming region 0x{headerId:x8} at page {resumePages:N0}.");
+            progressTask?.Increment(Math.Min(resumePages * XvdFile.PAGE_SIZE, totalPageNumber * XvdFile.PAGE_SIZE));
+        }
+
+        var pagesToSkipInSegments = resumePages;
+        while (currentSegment < _segments.Length && pagesToSkipInSegments > 0)
+        {
+            var segmentPages = Math.Max(1L, ((long)_segments[currentSegment].FileSize + XvdFile.PAGE_SIZE - 1) / XvdFile.PAGE_SIZE);
+            if (pagesToSkipInSegments >= segmentPages)
+            {
+                pagesToSkipInSegments -= segmentPages;
+                currentSegment++;
+            }
+            else break;
+        }
 
         while (_segments.Length > currentSegment && totalPageNumber > currentPageNumber)
         {
@@ -563,9 +663,14 @@ public partial class StreamedXvdFile : IDisposable
             if (outputDirectory != null)
                 Directory.CreateDirectory(outputDirectory);
 
-            using var fileStream = File.OpenWrite(outputPath);
+            var segmentResumePages = pagesToSkipInSegments;
+            var resumeBytes = Math.Min((long)fileSize, segmentResumePages * XvdFile.PAGE_SIZE);
+            using var fileStream = new FileStream(outputPath, segmentResumePages > 0 ? FileMode.OpenOrCreate : FileMode.Create, FileAccess.Write, FileShare.None);
+            fileStream.SetLength(resumeBytes);
+            fileStream.Position = resumeBytes;
+            pagesToSkipInSegments = 0;
 
-            var remainingFileSize = fileSize;
+            var remainingFileSize = fileSize - (uint)resumeBytes;
 
             do // even files that are completely empty take up one page of (padding) data, so this loop needs to run at least once.
             {
@@ -656,6 +761,11 @@ public partial class StreamedXvdFile : IDisposable
                 currentPageNumber++;
                 progressTask?.Increment(XvdFile.PAGE_SIZE);
                 onProgress?.Invoke(currentPageNumber, currentPageNumber * (long)XvdFile.PAGE_SIZE, (long)regionLength, headerId);
+                if (currentPageNumber % 2048 == 0)
+                {
+                    fileStream.Flush(true);
+                    onCheckpoint?.Invoke(currentPageNumber);
+                }
             } while (remainingFileSize > 0);
 
             currentSegment++;

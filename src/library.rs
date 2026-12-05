@@ -66,6 +66,8 @@ pub struct Library {
     pub view: LibraryView,
     pub status: String,
     rx: Option<Receiver<ScanResult>>,
+    excluded_paths: HashSet<String>,
+    last_prune: std::time::Instant,
     uninstall_rx: Option<Receiver<UninstallEvent>>,
     uninstall: Option<UninstallProgress>,
     uninstall_path: Option<PathBuf>,
@@ -95,6 +97,8 @@ impl Library {
             view: LibraryView::Grid,
             status: "Choose the folder where your games are installed.".into(),
             rx: None,
+            excluded_paths: HashSet::new(),
+            last_prune: std::time::Instant::now(),
             uninstall_rx: None,
             uninstall: None,
             uninstall_path: None,
@@ -116,10 +120,29 @@ impl Library {
             .collect()
     }
 
+    /// Reconcile even while a scan is running: its snapshot may already be stale.
+    pub fn reconcile(&mut self, excluded: Vec<PathBuf>) -> bool {
+        self.excluded_paths = excluded.iter().map(|path| path_key(path)).collect();
+        if let Some(path) = &self.uninstall_path {
+            self.excluded_paths.insert(path_key(path));
+        }
+        let check_disk = self.last_prune.elapsed() >= std::time::Duration::from_secs(2);
+        if check_disk {
+            self.last_prune = std::time::Instant::now();
+        }
+        let before = self.entries.len();
+        self.entries.retain(|entry| {
+            !self.excluded_paths.contains(&path_key(&entry.path))
+                && (!check_disk || entry.path.is_dir())
+        });
+        before != self.entries.len()
+    }
+
     pub fn scan(&mut self, root: &str, excluded_paths: Vec<PathBuf>) {
         let root = PathBuf::from(root.trim());
         let excluded_paths: HashSet<String> =
             excluded_paths.iter().map(|path| path_key(path)).collect();
+        self.excluded_paths = excluded_paths.clone();
         self.entries
             .retain(|entry| !excluded_paths.contains(&path_key(&entry.path)));
         let (tx, rx) = mpsc::channel();
@@ -134,7 +157,15 @@ impl Library {
     pub fn poll(&mut self) -> bool {
         let Some(rx) = &self.rx else { return false };
         match rx.try_recv() {
-            Ok(Ok(entries)) => {
+            Ok(Ok(mut entries)) => {
+                entries.retain(|entry| {
+                    entry.path.is_dir()
+                        && !self.excluded_paths.contains(&path_key(&entry.path))
+                        && self
+                            .uninstall_path
+                            .as_ref()
+                            .is_none_or(|path| path_key(path) != path_key(&entry.path))
+                });
                 self.status = format!(
                     "{} folders · {:.1} GB total",
                     entries.len(),
@@ -278,7 +309,8 @@ impl Library {
             Ok(()) => {
                 if let Some(path) = path {
                     remove_desktop_shortcuts(&path);
-                    self.entries.retain(|item| item.path != path);
+                    self.entries
+                        .retain(|item| path_key(&item.path) != path_key(&path));
                 }
                 self.status = format!("{} game folders found.", self.entries.len());
                 true
@@ -319,6 +351,8 @@ fn path_key(path: &Path) -> String {
     path.canonicalize()
         .unwrap_or_else(|_| path.to_path_buf())
         .to_string_lossy()
+        .trim_start_matches(r"\\?\")
+        .replace('/', "\\")
         .to_lowercase()
 }
 

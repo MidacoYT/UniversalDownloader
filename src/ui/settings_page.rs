@@ -45,6 +45,18 @@ pub fn show(ui: &mut egui::Ui, settings: &mut Settings) {
                         );
                     },
                 );
+                section(
+                    ui,
+                    icons::play(18.0),
+                    "Download bandwidth",
+                    "Total limit shared by game downloads. Default: 10 MB/s; lower it if your connection becomes unstable. Save to apply immediately.",
+                    |ui| {
+                        ui.add(egui::DragValue::new(&mut settings.download_mbps)
+                            .range(0.1..=1000.0)
+                            .speed(0.1)
+                            .suffix(" MB/s"));
+                    },
+                );
                 ui.add_space(4.0);
                 actions(ui, settings);
                 ui.add_space(6.0);

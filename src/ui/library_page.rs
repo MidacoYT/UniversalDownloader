@@ -49,6 +49,7 @@ impl StoreFilter {
 
 pub fn show(
     ui: &mut egui::Ui,
+    downloads: &crate::downloads::DownloadManager,
     library: &mut Library,
     catalog: &Catalog,
     epic_catalog: &Catalog,
@@ -80,7 +81,17 @@ pub fn show(
         .id_salt("library_scroll")
         .auto_shrink([false, false])
         .show(ui, |ui| {
-            if rows.is_empty() && !scanning {
+            let installing = installation_cards(
+                ui,
+                downloads,
+                library,
+                catalog,
+                epic_catalog,
+                store,
+                images,
+                out,
+            );
+            if rows.is_empty() && !scanning && !installing {
                 empty_state(ui, library.entries.is_empty());
             }
             match view {
@@ -676,4 +687,148 @@ fn empty_state(ui: &mut egui::Ui, nothing_scanned: bool) {
         ui.add_space(6.0);
         ui.label(RichText::new(text).color(theme::TEXT_MUTED));
     });
+}
+
+/// Incomplete installs are visible, but never offer Play or Uninstall.
+fn installation_cards(
+    ui: &mut egui::Ui,
+    downloads: &crate::downloads::DownloadManager,
+    library: &Library,
+    catalog: &Catalog,
+    epic_catalog: &Catalog,
+    store: StoreFilter,
+    images: &mut ImageCache,
+    out: &mut Vec<Action>,
+) -> bool {
+    use crate::downloads::DownloadStatus;
+    let mut shown = false;
+    for download in &downloads.entries {
+        if matches!(
+            download.status,
+            DownloadStatus::Completed | DownloadStatus::Cancelled
+        ) || download.game_id().is_none()
+            || !store.accepts(&download.store())
+            || !download
+                .name
+                .to_lowercase()
+                .contains(&library.search.trim().to_lowercase())
+        {
+            continue;
+        }
+        if !shown {
+            ui.label(
+                RichText::new("INSTALLING")
+                    .size(11.0)
+                    .strong()
+                    .color(theme::ACCENT_LIGHT),
+            );
+            ui.add_space(8.0);
+        }
+        shown = true;
+        egui::Frame::new()
+            .fill(theme::BG_CARD)
+            .stroke(egui::Stroke::new(1.0, theme::BORDER))
+            .corner_radius(10)
+            .inner_margin(egui::Margin::same(16))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    let game = catalog
+                        .games
+                        .iter()
+                        .chain(&epic_catalog.games)
+                        .find(|game| {
+                            Some(game.id.as_str()) == download.game_id()
+                                && game.store == download.store()
+                        });
+                    if let Some(game) = game {
+                        images.request(ui.ctx(), &game.id, &game.image, (192, 108));
+                        let (rect, _) =
+                            ui.allocate_exact_size(egui::vec2(96.0, 54.0), egui::Sense::hover());
+                        if let Some(texture) = images.get(&game.id) {
+                            images::paint_cover(
+                                ui,
+                                texture,
+                                rect,
+                                egui::CornerRadius::same(6),
+                                1.0,
+                            );
+                        } else {
+                            images::paint_placeholder(
+                                ui,
+                                rect,
+                                egui::CornerRadius::same(6),
+                                &download.name,
+                            );
+                        }
+                    }
+                    ui.add_space(8.0);
+                    ui.vertical(|ui| {
+                        ui.set_width((ui.available_width() - 130.0).max(100.0));
+                        ui.add(
+                            egui::Label::new(RichText::new(&download.name).size(15.0).strong())
+                                .truncate(),
+                        );
+                        let stage = match &download.status {
+                            DownloadStatus::Queued => "Queued".to_owned(),
+                            DownloadStatus::Paused => "Paused".to_owned(),
+                            DownloadStatus::Extracting => "Installing files".to_owned(),
+                            DownloadStatus::Registering => "Registering game".to_owned(),
+                            DownloadStatus::Failed(error) => {
+                                format!("Installation failed: {error}")
+                            }
+                            _ => format!(
+                                "Downloading - {:.1} MB/s",
+                                download.speed as f64 / 1_000_000.0
+                            ),
+                        };
+                        ui.add(egui::Label::new(widgets::muted(stage, 11.5)).truncate());
+                        let fraction = if download.status == DownloadStatus::Extracting {
+                            download
+                                .installer_percent
+                                .map(|percent| percent as f32 / 100.0)
+                        } else if download.status == DownloadStatus::Registering
+                            || download.total == 0
+                        {
+                            None
+                        } else {
+                            Some(
+                                (download.received as f64 / download.total as f64).clamp(0.0, 1.0)
+                                    as f32,
+                            )
+                        };
+                        let bar = egui::ProgressBar::new(fraction.unwrap_or(0.0))
+                            .desired_width(ui.available_width())
+                            .desired_height(6.0)
+                            .fill(theme::ACCENT)
+                            .animate(
+                                fraction.is_none()
+                                    && !matches!(
+                                        download.status,
+                                        DownloadStatus::Paused | DownloadStatus::Failed(_)
+                                    ),
+                            );
+                        ui.add(bar);
+                        if download.total > 0 {
+                            ui.label(widgets::muted(
+                                format!(
+                                    "{} / {}",
+                                    crate::util::format_size(download.received),
+                                    crate::util::format_size(download.total)
+                                ),
+                                10.5,
+                            ));
+                        }
+                    });
+                    if ui.button("View download").clicked() {
+                        out.push(Action::Navigate(Page::Downloads));
+                    }
+                });
+            });
+        ui.add_space(10.0);
+    }
+    if shown {
+        ui.add_space(16.0);
+    }
+    shown
 }

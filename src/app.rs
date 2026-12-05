@@ -243,6 +243,8 @@ impl App {
         if epic_info_changed {
             self.epic_catalog.mark_dirty();
         }
+        self.library
+            .reconcile(self.downloads.incomplete_library_paths());
         let library_changed = self.library.poll();
         if self.library.poll_uninstall() {
             self.rematch_library();
@@ -259,6 +261,12 @@ impl App {
             .map(|entry| entry.id)
             .collect();
         self.downloads.poll();
+        if self
+            .library
+            .reconcile(self.downloads.incomplete_library_paths())
+        {
+            self.rematch_library();
+        }
         let download_changed_library = self.downloads.take_library_change();
         // Comme Xbox ou Epic : le raccourci bureau est créé automatiquement
         // dès qu'une installation vient de se terminer.
@@ -325,11 +333,12 @@ impl App {
             || self.downloads.is_active()
         {
             ctx.request_repaint_after(Duration::from_millis(100));
-        } else if self
-            .downloads
-            .entries
-            .iter()
-            .any(|entry| entry.status == crate::downloads::DownloadStatus::Completed)
+        } else if self.page == Page::Library
+            || self
+                .downloads
+                .entries
+                .iter()
+                .any(|entry| entry.status == crate::downloads::DownloadStatus::Completed)
         {
             ctx.request_repaint_after(Duration::from_secs(2));
         }
@@ -535,6 +544,7 @@ impl App {
             },
             Page::Library => library_page::show(
                 ui,
+                &self.downloads,
                 &mut self.library,
                 &self.catalog,
                 &self.epic_catalog,

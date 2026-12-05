@@ -9,6 +9,7 @@ Commands supported for both local and streamed types:
 - `extract`
     - Lets you decrypt and extract the embedded files contained within a XVC.  
     *Note: Only supports the newer type of XVC which do not just contain a disk partition. (SegmentMetadata.bin)*
+    - For URL extractions, completed regions and page checkpoints are saved in `.xvdtool-streaming-resume.json` in the output folder. Running the same extraction again skips completed regions and resumes an interrupted region from its latest checkpoint.
 - `extract-embedded-xvd`
     - Lets you extract the (encrypted) embedded XVD for Xbox XVCs.
 
